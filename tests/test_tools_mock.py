@@ -367,12 +367,34 @@ class TestListAvailableBlocks(unittest.TestCase):
 class TestSnapBlockToGrid(unittest.TestCase):
 
     def test_snaps_to_grid(self):
-        result = s.snap_block_to_grid("Column_300x300", [1300, 1700], grid_x=1000, grid_y=1000)
+        result = s.snap_block_to_grid("Desk_1500x750", [1490, 2010], 1000, 1000)
         self.assertEqual(result["status"], "success")
-        snapped = result["snapped_point"]
-        self.assertAlmostEqual(snapped[0] % 1000, 0.0)
-        self.assertAlmostEqual(snapped[1] % 1000, 0.0)
+        pt = result["snapped_point"]
+        self.assertEqual(pt, [1000.0, 2000.0, 0.0])
 
+class TestDraftingTools(unittest.TestCase):
+    def test_offset_entity(self):
+        # Draw a line
+        line_res = s.draw_line([0, 0], [1000, 0])
+        handle = line_res["handle"]
+        # Offset it
+        off_res = s.offset_entity(handle, 500)
+        self.assertEqual(off_res["status"], "success")
+        self.assertIn("new_handle", off_res)
+        
+    def test_trim_entity(self):
+        h_line = s.draw_line([-500, 0], [500, 0])["handle"]
+        v_line = s.draw_line([0, -500], [0, 500])["handle"]
+        # Trim v_line using h_line, keeping the top part (point at 0, 200)
+        trim_res = s.trim_entity(v_line, h_line, [0, 200])
+        self.assertEqual(trim_res["status"], "success")
+        
+    def test_extend_entity(self):
+        h_line = s.draw_line([-500, 500], [500, 500])["handle"]
+        v_line = s.draw_line([0, 0], [0, 200])["handle"]
+        # Extend v_line to h_line
+        ext_res = s.extend_entity(v_line, h_line)
+        self.assertEqual(ext_res["status"], "success")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

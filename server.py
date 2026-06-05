@@ -23,7 +23,7 @@ from config import config
 from undo_manager import undo_manager
 from unit_engine import unit_engine
 from block_library import block_library
-import coordinate_utils
+import coordinate_utils as coord
 
 logging.basicConfig(
     level=logging.INFO,
@@ -417,7 +417,7 @@ def draw_wall(
         if length < config.arch("min_wall_length"):
             return {"status": "error", "error": f"Wall length {length:.1f} is shorter than minimum {config.arch('min_wall_length')}"}
 
-        corners = coordinate_utils.calculate_wall_corners(
+        corners = coord.calculate_wall_corners(
             (x1, y1, start_point[2] if len(start_point) > 2 else 0.0),
             (x2, y2, end_point[2] if len(end_point) > 2 else 0.0),
             thickness,
@@ -498,7 +498,7 @@ def create_room(
         with undo_manager.undo_group(f"create_room_{room_name}"):
             # Draw the four walls
             for direction, (start, end) in wall_axes.items():
-                corners = coordinate_utils.calculate_wall_corners(
+                corners = coord.calculate_wall_corners(
                     tuple(start), tuple(end), wall_thickness
                 )
                 h = client.draw_polyline(corners, layer=wall_layer, is_closed=True)
@@ -655,7 +655,7 @@ def calculate_room_area(boundary_handle: str) -> Dict[str, Any]:
             return {"status": "error", "error": "Need at least 3 vertices to calculate area."}
 
         verts_2d = [(v[0], v[1]) for v in vertices]
-        area_drawing = coordinate_utils.get_polygon_area(verts_2d)
+        area_drawing = coord.get_polygon_area(verts_2d)
 
         # Convert area from drawing units squared to m²
         drawing_unit = unit_engine.drawing_unit
@@ -715,7 +715,7 @@ def label_room(
             return {"status": "error", "error": "Boundary has too few vertices."}
 
         verts_2d = [(v[0], v[1]) for v in vertices]
-        cx, cy = coordinate_utils.get_polygon_centroid(verts_2d)
+        cx, cy = coord.get_polygon_centroid(verts_2d)
         z = vertices[0][2] if vertices else 0.0
 
         label = room_name
@@ -880,7 +880,7 @@ def snap_block_to_grid(
     logger.info(f"Tool: snap_block_to_grid('{block_name}', near={point}, grid={grid_x}x{grid_y})")
     try:
         p3d = (float(point[0]), float(point[1]), float(point[2]) if len(point) > 2 else 0.0)
-        snapped = coordinate_utils.snap_point_to_grid(p3d, grid_x, grid_y)
+        snapped = coord.snap_point_to_grid(p3d, grid_x, grid_y)
 
         with undo_manager.undo_group("snap_block_to_grid"):
             handle = client.insert_block(block_name, list(snapped), rotation)
@@ -940,7 +940,7 @@ def align_block_to_wall_segment(
 
         thickness = wall_ent.get("thickness", config.arch("default_wall_thickness"))
 
-        ins_pt, rotation_deg = coordinate_utils.align_block_to_wall(
+        ins_pt, rotation_deg = coord.align_block_to_wall(
             wall_start=start_pt,
             wall_end=end_pt,
             block_offset_ratio=offset_ratio,
@@ -1067,6 +1067,132 @@ def modify_entity(
         return {"status": "error", "error": f"Action '{action}' failed on entity '{entity_id}'"}
     except Exception as e:
         logger.error(f"modify_entity error: {e}")
+        return {"status": "error", "error": str(e)}
+
+
+# -----------------------------------------------------------------------------
+# Phase 5: Advanced Drafting Tools
+# -----------------------------------------------------------------------------
+
+@mcp.tool()
+def offset_entity(
+    entity_id: str,
+    distance: float,
+    layer: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Creates a parallel copy of a line or polyline at a specified distance.
+    Positive distance offsets to the "right" (based on drawing direction), negative to the "left".
+    """
+    logger.info(f"Tool: offset_entity(id={entity_id}, dist={distance})")
+    try:
+        entities = client.query_entities_fast(limit=1000)
+        source_ent = next((e for e in entities if e["handle"] == entity_id), None)
+        if not source_ent:
+            return {"status": "error", "error": f"Entity '{entity_id}' not found."}
+            
+        ent_type = source_ent.get("type", "").lower()
+        if ent_type == "line":
+            pts = [source_ent["start"], source_ent["end"]]
+            new_pts = coord.offset_points(pts, distance, False)
+            with undo_manager.undo_group("offset_line"):
+                h = client.draw_line(new_pts[0], new_pts[1], layer or source_ent.get("layer", "0"))
+            return {"status": "success", "new_handle": h}
+            
+        elif ent_type == "polyline":
+            pts = source_ent.get("vertices", [])
+            is_closed = source_ent.get("closed", False)
+            new_pts = coord.offset_points(pts, distance, is_closed)
+            with undo_manager.undo_group("offset_polyline"):
+                h = client.draw_polyline(new_pts, is_closed, layer or source_ent.get("layer", "0"))
+            return {"status": "success", "new_handle": h}
+            
+        else:
+            return {"status": "error", "error": f"offset_entity not supported for type {ent_type}"}
+            
+    except Exception as e:
+        logger.error(f"offset_entity error: {e}")
+        return {"status": "error", "error": str(e)}
+
+
+@mcp.tool()
+def trim_entity(
+    entity_to_trim_id: str,
+    cutting_edge_id: str,
+    point_to_keep: List[float]
+) -> Dict[str, Any]:
+    """
+    Trims a line segment against a cutting edge line segment.
+    point_to_keep: (x,y,z) coordinate indicating which side of the trimmed line to keep.
+    """
+    logger.info(f"Tool: trim_entity(trim={entity_to_trim_id}, edge={cutting_edge_id})")
+    try:
+        entities = client.query_entities_fast(limit=1000)
+        target = next((e for e in entities if e["handle"] == entity_to_trim_id), None)
+        edge = next((e for e in entities if e["handle"] == cutting_edge_id), None)
+        
+        if not target or not edge:
+            return {"status": "error", "error": "Target or cutting edge not found."}
+            
+        if target.get("type", "").lower() != "line" or edge.get("type", "").lower() != "line":
+            return {"status": "error", "error": "trim_entity currently only supports Line entities."}
+            
+        target_seg = (tuple(target["start"]), tuple(target["end"]))
+        edge_seg = (tuple(edge["start"]), tuple(edge["end"]))
+        keep_pt = tuple(point_to_keep)
+        
+        new_seg = coord.trim_segment(target_seg, edge_seg, keep_pt)
+        if not new_seg:
+            return {"status": "error", "error": "Lines do not intersect or invalid trim parameters."}
+            
+        with undo_manager.undo_group("trim_entity"):
+            success = client.update_entity_geometry(entity_to_trim_id, [list(new_seg[0]), list(new_seg[1])])
+            
+        if success:
+            return {"status": "success", "entity_id": entity_to_trim_id, "action": "trimmed"}
+        return {"status": "error", "error": "Failed to update entity geometry."}
+        
+    except Exception as e:
+        logger.error(f"trim_entity error: {e}")
+        return {"status": "error", "error": str(e)}
+
+
+@mcp.tool()
+def extend_entity(
+    entity_to_extend_id: str,
+    boundary_edge_id: str
+) -> Dict[str, Any]:
+    """
+    Extends a line segment to meet a boundary edge line segment.
+    """
+    logger.info(f"Tool: extend_entity(extend={entity_to_extend_id}, boundary={boundary_edge_id})")
+    try:
+        entities = client.query_entities_fast(limit=1000)
+        target = next((e for e in entities if e["handle"] == entity_to_extend_id), None)
+        edge = next((e for e in entities if e["handle"] == boundary_edge_id), None)
+        
+        if not target or not edge:
+            return {"status": "error", "error": "Target or boundary edge not found."}
+            
+        if target.get("type", "").lower() != "line" or edge.get("type", "").lower() != "line":
+            return {"status": "error", "error": "extend_entity currently only supports Line entities."}
+            
+        target_seg = (tuple(target["start"]), tuple(target["end"]))
+        edge_seg = (tuple(edge["start"]), tuple(edge["end"]))
+        
+        new_seg = coord.extend_segment(target_seg, edge_seg)
+        if not new_seg:
+            return {"status": "error", "error": "Lines will not intersect when extended."}
+            
+        with undo_manager.undo_group("extend_entity"):
+            success = client.update_entity_geometry(entity_to_extend_id, [list(new_seg[0]), list(new_seg[1])])
+            
+        if success:
+            return {"status": "success", "entity_id": entity_to_extend_id, "action": "extended"}
+        return {"status": "error", "error": "Failed to update entity geometry."}
+        
+    except Exception as e:
+        logger.error(f"extend_entity error: {e}")
         return {"status": "error", "error": str(e)}
 
 
@@ -1545,7 +1671,7 @@ def _insert_on_wall(
     else:
         return None
 
-    ins_pt, rotation_deg = coordinate_utils.align_block_to_wall(
+    ins_pt, rotation_deg = coord.align_block_to_wall(
         wall_start=start_pt,
         wall_end=end_pt,
         block_offset_ratio=offset_ratio,

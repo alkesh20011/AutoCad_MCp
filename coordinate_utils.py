@@ -334,3 +334,190 @@ def calculate_wall_corners(
     p3 = [x2 - ox, y2 - oy, z]
     p4 = [x1 - ox, y1 - oy, z]
     return [p1, p2, p3, p4]
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Advanced Drafting Geometry (Pure Python)
+# ---------------------------------------------------------------------------
+
+def _line_intersection_2d(
+    p1: Tuple[float, float], p2: Tuple[float, float],
+    p3: Tuple[float, float], p4: Tuple[float, float],
+    infinite_lines: bool = False
+) -> Optional[Tuple[float, float]]:
+    """
+    Finds the intersection of two 2D lines/segments.
+    Returns (x, y) or None if parallel/non-intersecting.
+    """
+    x1, y1 = p1[0], p1[1]
+    x2, y2 = p2[0], p2[1]
+    x3, y3 = p3[0], p3[1]
+    x4, y4 = p4[0], p4[1]
+
+    den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(den) < 1e-10:
+        return None  # Parallel
+
+    t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den
+    u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / den
+
+    if infinite_lines or (0.0 - 1e-6 <= t <= 1.0 + 1e-6 and 0.0 - 1e-6 <= u <= 1.0 + 1e-6):
+        return (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
+    return None
+
+
+def offset_segment(
+    p1: Tuple[float, float, float], 
+    p2: Tuple[float, float, float], 
+    distance: float
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """
+    Offsets a single line segment by `distance`. 
+    Positive distance is to the "right" (looking from p1 to p2).
+    """
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    length = math.sqrt(dx * dx + dy * dy)
+    if length < 1e-10:
+        return p1, p2
+    
+    # Perpendicular vector to the right
+    nx = (dy / length) * distance
+    ny = (-dx / length) * distance
+
+    return (
+        (p1[0] + nx, p1[1] + ny, p1[2]),
+        (p2[0] + nx, p2[1] + ny, p2[2])
+    )
+
+
+def offset_points(
+    points: List[Tuple[float, float, float]], 
+    distance: float, 
+    is_closed: bool = False
+) -> List[Tuple[float, float, float]]:
+    """
+    Calculates the offset vertices of a polyline.
+    Handles miter joints at vertices. Does not handle complex self-intersections.
+    """
+    if len(points) < 2:
+        return points
+
+    # Offset each segment
+    segments = []
+    for i in range(len(points) - 1):
+        segments.append(offset_segment(points[i], points[i+1], distance))
+    if is_closed:
+        segments.append(offset_segment(points[-1], points[0], distance))
+
+    result = []
+    
+    # Find intersections of adjacent offset segments to form the new vertices
+    for i in range(len(segments)):
+        seg1 = segments[i]
+        seg2 = segments[(i + 1) % len(segments)] if is_closed else None
+        
+        if i == 0 and not is_closed:
+            result.append(seg1[0])
+            
+        if seg2:
+            # Intersect seg1 and seg2 as infinite lines to find the corner
+            intersect = _line_intersection_2d(
+                (seg1[0][0], seg1[0][1]), (seg1[1][0], seg1[1][1]),
+                (seg2[0][0], seg2[0][1]), (seg2[1][0], seg2[1][1]),
+                infinite_lines=True
+            )
+            if intersect:
+                result.append((intersect[0], intersect[1], points[i+1][2]))
+            else:
+                # Parallel (collinear) segments
+                result.append(seg1[1])
+        else:
+            if i < len(segments) - 1:
+                seg2_open = segments[i+1]
+                intersect = _line_intersection_2d(
+                    (seg1[0][0], seg1[0][1]), (seg1[1][0], seg1[1][1]),
+                    (seg2_open[0][0], seg2_open[0][1]), (seg2_open[1][0], seg2_open[1][1]),
+                    infinite_lines=True
+                )
+                if intersect:
+                    result.append((intersect[0], intersect[1], points[i+1][2]))
+                else:
+                    result.append(seg1[1])
+            else:
+                result.append(seg1[1])
+
+    return result
+
+
+def trim_segment(
+    segment: Tuple[Tuple[float, float, float], Tuple[float, float, float]],
+    cutting_edge: Tuple[Tuple[float, float, float], Tuple[float, float, float]],
+    keep_point: Tuple[float, float, float]
+) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+    """
+    Trims `segment` using `cutting_edge`.
+    `keep_point` determines which side of the segment to keep.
+    Returns the new trimmed segment, or None if no valid trim.
+    """
+    intersect = _line_intersection_2d(
+        (segment[0][0], segment[0][1]), (segment[1][0], segment[1][1]),
+        (cutting_edge[0][0], cutting_edge[0][1]), (cutting_edge[1][0], cutting_edge[1][1]),
+        infinite_lines=True
+    )
+    if not intersect:
+        return None
+        
+    ix, iy = intersect
+    z = segment[0][2] if len(segment[0]) > 2 else 0.0
+    int_pt = (ix, iy, z)
+    
+    # Check if intersection actually falls on the segment
+    dist1 = get_distance(segment[0], int_pt)
+    dist2 = get_distance(segment[1], int_pt)
+    seg_len = get_distance(segment[0], segment[1])
+    if dist1 + dist2 > seg_len + 1e-5:
+        return None # Intersection is outside the segment
+        
+    # Ensure keep_point is 3D
+    kp = (keep_point[0], keep_point[1], keep_point[2] if len(keep_point) > 2 else 0.0)
+        
+    # Which end to keep? Compare distance from keep_point to original endpoints
+    d_to_p1 = get_distance(kp, segment[0])
+    d_to_p2 = get_distance(kp, segment[1])
+    
+    if d_to_p1 < d_to_p2:
+        return (segment[0], int_pt)
+    else:
+        return (int_pt, segment[1])
+
+
+def extend_segment(
+    segment: Tuple[Tuple[float, float, float], Tuple[float, float, float]],
+    boundary_edge: Tuple[Tuple[float, float, float], Tuple[float, float, float]]
+) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+    """
+    Extends `segment` to intersect `boundary_edge`.
+    Returns the new extended segment, or None if they don't intersect.
+    """
+    intersect = _line_intersection_2d(
+        (segment[0][0], segment[0][1]), (segment[1][0], segment[1][1]),
+        (boundary_edge[0][0], boundary_edge[0][1]), (boundary_edge[1][0], boundary_edge[1][1]),
+        infinite_lines=True
+    )
+    if not intersect:
+        return None
+        
+    ix, iy = intersect
+    z = segment[0][2] if len(segment[0]) > 2 else 0.0
+    int_pt = (ix, iy, z)
+    
+    # Extend the end that is closer to the intersection
+    d1 = get_distance(segment[0], int_pt)
+    d2 = get_distance(segment[1], int_pt)
+    
+    if d1 < d2:
+        return (int_pt, segment[1])
+    else:
+        return (segment[0], int_pt)
+

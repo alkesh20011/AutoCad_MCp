@@ -218,5 +218,48 @@ class TestSnapToEntities(unittest.TestCase):
         self.assertIsNone(mode)
 
 
+class TestDraftingGeometry(unittest.TestCase):
+    def test_offset_segment_positive(self):
+        from coordinate_utils import offset_segment, trim_segment, extend_segment
+        # Line from (0,0) to (10,0)
+        p1, p2 = offset_segment((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), 5.0)
+        self.assertAlmostEqual(p1[0], 0.0)
+        self.assertAlmostEqual(p1[1], -5.0) # Right side of +X axis is -Y
+        self.assertAlmostEqual(p2[0], 10.0)
+        self.assertAlmostEqual(p2[1], -5.0)
+
+    def test_offset_segment_negative(self):
+        from coordinate_utils import offset_segment
+        p1, p2 = offset_segment((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), -5.0)
+        self.assertAlmostEqual(p1[1], 5.0)
+        self.assertAlmostEqual(p2[1], 5.0)
+
+    def test_trim_segment(self):
+        from coordinate_utils import trim_segment
+        # Segment from (0,-5) to (0,5). Crosses X axis.
+        seg = ((0.0, -5.0, 0.0), (0.0, 5.0, 0.0))
+        # Cutting edge along X axis
+        cut = ((-10.0, 0.0, 0.0), (10.0, 0.0, 0.0))
+        # Keep point at (0, 4) - i.e., keep the top half
+        keep = (0.0, 4.0, 0.0)
+        
+        trimmed = trim_segment(seg, cut, keep)
+        self.assertIsNotNone(trimmed)
+        self.assertAlmostEqual(trimmed[0][1], 0.0) # new start point at origin
+        self.assertAlmostEqual(trimmed[1][1], 5.0) # original end point
+
+    def test_extend_segment(self):
+        from coordinate_utils import extend_segment
+        # Segment from (0,0) to (0,5).
+        seg = ((0.0, 0.0, 0.0), (0.0, 5.0, 0.0))
+        # Boundary edge at Y=10
+        boundary = ((-10.0, 10.0, 0.0), (10.0, 10.0, 0.0))
+        
+        extended = extend_segment(seg, boundary)
+        self.assertIsNotNone(extended)
+        self.assertAlmostEqual(extended[0][1], 0.0) # original start
+        self.assertAlmostEqual(extended[1][1], 10.0) # new end at boundary
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

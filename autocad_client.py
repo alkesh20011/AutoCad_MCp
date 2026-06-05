@@ -863,6 +863,60 @@ class AutoCADClient:
             logger.info(f"Inserted block '{block_name}' at {ins_pt}")
             return ref.Handle
 
+    @com_retry()
+    def update_entity_geometry(self, entity_id: str, new_points: List[List[float]]) -> bool:
+        """
+        Updates the vertices/endpoints of an existing Line or Polyline.
+        For lines, new_points must have 2 points.
+        """
+        self.connect()
+        if self.is_mock:
+            if entity_id not in self.mock.entities:
+                return False
+            ent = self.mock.entities[entity_id]
+            t = ent.get("type", "").lower()
+            if t == "line" and len(new_points) == 2:
+                ent["start"] = new_points[0]
+                ent["end"] = new_points[1]
+                return True
+            elif t == "polyline":
+                # Only update vertices, leave closed status alone
+                ent["vertices"] = new_points
+                return True
+            return False
+
+        with _com_lock:
+            try:
+                entity = self._doc.HandleToObject(entity_id)
+            except Exception:
+                return False
+
+            obj_name = entity.ObjectName
+            try:
+                if obj_name == "AcDbLine":
+                    if len(new_points) >= 2:
+                        entity.StartPoint = to_variant_point(new_points[0])
+                        entity.EndPoint = to_variant_point(new_points[1])
+                        entity.Update()
+                        return True
+                elif obj_name in ("AcDbPolyline", "AcDb2dPolyline"):
+                    coords = []
+                    for pt in new_points:
+                        coords.extend([pt[0], pt[1]])
+                    entity.Coordinates = to_variant_double_array(coords)
+                    entity.Update()
+                    return True
+                elif obj_name == "AcDb3dPolyline":
+                    coords = []
+                    for pt in new_points:
+                        coords.extend([pt[0], pt[1], pt[2] if len(pt)>2 else 0.0])
+                    entity.Coordinates = to_variant_double_array(coords)
+                    entity.Update()
+                    return True
+            except Exception as e:
+                logger.error(f"update_entity_geometry error: {e}")
+            return False
+
     # ------------------------------------------------------------------
     # Modification Operations
     # ------------------------------------------------------------------
