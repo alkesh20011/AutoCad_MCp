@@ -1,0 +1,19 @@
+# AutoCAD MCP Server Dependencies
+# Production-grade requirements
+
+# Core MCP framework
+mcp>=1.0.0
+
+# Configuration parsing
+pyyaml>=6.0
+
+# Windows-only: AutoCAD COM automation
+# Uncomment on Windows before running in live mode:
+# pywin32>=306; sys_platform == 'win32'
+
+# Testing
+pytest>=7.0
+pytest-cov>=4.0
+
+# Optional: For development convenience
+# ipython>=8.0
