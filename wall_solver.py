@@ -47,8 +47,15 @@ def _line_segment_intersection(
     x4, y4 = p4
 
     denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
-    if abs(denom) < EPSILON:
+    if abs(denom) < 1e-10:
         return None  # Parallel or coincident
+
+    len1 = math.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
+    len2 = math.sqrt((x4 - x3) ** 2 + (y4 - y3) ** 2)
+    if len1 > 1e-10 and len2 > 1e-10:
+        sin_theta = abs(denom) / (len1 * len2)
+        if sin_theta < 1e-5:
+            return None
 
     t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom
     u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom
@@ -132,6 +139,11 @@ def classify_junction(
     
     Returns: "L", "T_A_end", "T_B_end", "cross", "none"
     """
+    import math
+    # Guard against NaN or infinite inputs — treat as cross junction
+    if not math.isfinite(t) or not math.isfinite(u):
+        return "cross"
+
     a_at_end = abs(t) < tolerance or abs(t - 1.0) < tolerance
     b_at_end = abs(u) < tolerance or abs(u - 1.0) < tolerance
 
@@ -143,6 +155,7 @@ def classify_junction(
         return "T_B_end"  # Wall B terminates into Wall A
     else:
         return "cross"  # Both walls cross each other
+
 
 
 def solve_wall_junctions(
@@ -177,6 +190,77 @@ def solve_wall_junctions(
             cl_b = _wall_to_centerline(wall_b["vertices"])
 
             if cl_a is None or cl_b is None:
+                continue
+
+            x1, y1 = cl_a[0]
+            x2, y2 = cl_a[1]
+            x3, y3 = cl_b[0]
+            x4, y4 = cl_b[1]
+
+            dx1 = x2 - x1
+            dy1 = y2 - y1
+            l1 = math.sqrt(dx1 * dx1 + dy1 * dy1)
+
+            dx2 = x4 - x3
+            dy2 = y4 - y3
+            l2 = math.sqrt(dx2 * dx2 + dy2 * dy2)
+
+            if l1 < 1e-10 or l2 < 1e-10:
+                continue
+
+            denom = dx1 * dy2 - dy1 * dx2
+            sin_theta = abs(denom) / (l1 * l2)
+
+            if sin_theta < 1e-5:
+                # Parallel handling
+                perp_dist = abs((x1 - x3) * dy2 - (y1 - y3) * dx2) / l2
+                if perp_dist < 1.0:
+                    t3 = ((x3 - x1) * dx1 + (y3 - y1) * dy1) / (l1 * l1)
+                    t4 = ((x4 - x1) * dx1 + (y4 - y1) * dy1) / (l1 * l1)
+                    t_min, t_max = min(t3, t4), max(t3, t4)
+                    
+                    if t_max > 0.0 and t_min < 1.0:
+                        o_mid = (max(0.0, t_min) + min(1.0, t_max)) / 2.0
+                        P_mid = (x1 + o_mid * dx1, y1 + o_mid * dy1)
+                        
+                        new_cl_a_start, new_cl_a_end = cl_a[0], cl_a[1]
+                        new_cl_b_start, new_cl_b_end = cl_b[0], cl_b[1]
+                        
+                        if t_min >= 0.0 and t_max <= 1.0:
+                            new_cl_b_start = P_mid
+                            new_cl_b_end = P_mid
+                        elif t_min <= 0.0 and t_max >= 1.0:
+                            new_cl_a_start = P_mid
+                            new_cl_a_end = P_mid
+                        else:
+                            if o_mid < 0.5:
+                                new_cl_a_start = P_mid
+                            else:
+                                new_cl_a_end = P_mid
+                            
+                            u_mid = ((P_mid[0] - x3) * dx2 + (P_mid[1] - y3) * dy2) / (l2 * l2)
+                            if u_mid < 0.5:
+                                new_cl_b_start = P_mid
+                            else:
+                                new_cl_b_end = P_mid
+                        
+                        thick_a = _wall_thickness_from_vertices(wall_a["vertices"])
+                        thick_b = _wall_thickness_from_vertices(wall_b["vertices"])
+                        z_a = wall_a["vertices"][0][2] if wall_a["vertices"] else 0.0
+                        z_b = wall_b["vertices"][0][2] if wall_b["vertices"] else 0.0
+                        
+                        new_verts_a = _build_wall_polyline_vertices(new_cl_a_start, new_cl_a_end, thick_a, z_a)
+                        new_verts_b = _build_wall_polyline_vertices(new_cl_b_start, new_cl_b_end, thick_b, z_b)
+                        
+                        updated_a = dict(working_walls[h_a])
+                        updated_a["vertices"] = new_verts_a
+                        working_walls[h_a] = updated_a
+                        modified[h_a] = updated_a
+
+                        updated_b = dict(working_walls[h_b])
+                        updated_b["vertices"] = new_verts_b
+                        working_walls[h_b] = updated_b
+                        modified[h_b] = updated_b
                 continue
 
             result = _line_segment_intersection(cl_a[0], cl_a[1], cl_b[0], cl_b[1])

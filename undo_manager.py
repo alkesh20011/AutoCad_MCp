@@ -35,13 +35,14 @@ class UndoManager:
         self._mock_undo_stack: list = []  # List of entity state snapshots
         self._mock_redo_stack: list = []
         self._mock_engine: Any = None
-        self._in_group: bool = False
+        self._group_depth: int = 0  # Nesting counter (0 = not in any group)
 
     def configure(self, doc: Any = None, is_mock: bool = True, mock_engine: Any = None) -> None:
         """Configure with actual AutoCAD document or mock engine."""
         self._doc = doc
         self._is_mock = is_mock
         self._mock_engine = mock_engine
+        self._group_depth = 0  # Reset nesting depth on reconfigure
 
     @contextmanager
     def undo_group(self, action_name: str = "MCP Action"):
@@ -68,8 +69,9 @@ class UndoManager:
 
     def _begin_group(self, name: str) -> None:
         """Starts an undo mark group in AutoCAD."""
-        if self._in_group:
-            # Already in a group — nested groups not supported, ignore
+        self._group_depth += 1
+        if self._group_depth > 1:
+            # Already in an outer group — nested groups not supported, skip
             return
 
         if self._is_mock:
@@ -80,6 +82,8 @@ class UndoManager:
                     "action": name,
                     "entities": copy.deepcopy(self._mock_engine.entities),
                     "layers": copy.deepcopy(self._mock_engine.layers),
+                    "active_layout": self._mock_engine.active_layout,
+                    "layouts": copy.deepcopy(self._mock_engine.layouts),
                 }
                 self._mock_undo_stack.append(snapshot)
                 self._mock_redo_stack.clear()
@@ -91,11 +95,14 @@ class UndoManager:
             except Exception as e:
                 logger.warning(f"Could not start undo mark: {e}")
 
-        self._in_group = True
-
     def _end_group(self) -> None:
         """Ends the current undo mark group."""
-        self._in_group = False
+        if self._group_depth > 0:
+            self._group_depth -= 1
+
+        if self._group_depth > 0:
+            # Still inside an outer group — don't actually end the mark yet
+            return
 
         if self._is_mock:
             pass  # Mock snapshot already captured at begin
@@ -120,6 +127,8 @@ class UndoManager:
                     "action": "redo_target",
                     "entities": copy.deepcopy(self._mock_engine.entities),
                     "layers": copy.deepcopy(self._mock_engine.layers),
+                    "active_layout": self._mock_engine.active_layout,
+                    "layouts": copy.deepcopy(self._mock_engine.layouts),
                 }
                 self._mock_redo_stack.append(current_snapshot)
 
@@ -127,6 +136,8 @@ class UndoManager:
                 prev = self._mock_undo_stack.pop()
                 self._mock_engine.entities = prev["entities"]
                 self._mock_engine.layers = prev["layers"]
+                self._mock_engine.active_layout = prev.get("active_layout", "Model")
+                self._mock_engine.layouts = prev.get("layouts", self._mock_engine.layouts)
                 logger.info(f"Undone action: '{prev['action']}'")
                 return True
             return False

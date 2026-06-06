@@ -126,7 +126,8 @@ class BlockLibraryManager:
         return None
 
     def list_available_blocks(self) -> List[Dict[str, str]]:
-        """Returns all blocks available in the library (deduplicated)."""
+        """Returns all blocks available in the library (deduplicated).
+        Falls back to built-in canonical block names when no .dwg files are found."""
         seen = set()
         result = []
         for name, path in self._catalogue.items():
@@ -136,6 +137,12 @@ class BlockLibraryManager:
                     "block_name": path.stem,
                     "file_path": str(path),
                 })
+
+        # If no .dwg files found on disk, return the built-in known block names
+        if not result:
+            canonical_names = sorted(set(BLOCK_ALIASES.values()))
+            result = [{"block_name": n, "file_path": ""} for n in canonical_names]
+
         return sorted(result, key=lambda x: x["block_name"])
 
     def list_drawing_blocks(self, doc: Any) -> List[str]:

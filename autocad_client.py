@@ -114,6 +114,12 @@ class MockCADEngine:
         self._handle_counter: int = 0x100
         self.drawing_units: str = "mm"
         self.insunits: int = 4  # mm
+        self.layouts: Dict[str, Dict[str, Any]] = {
+            "Model": {"active": True},
+            "Layout1": {"active": False},
+            "Layout2": {"active": False}
+        }
+        self.active_layout: str = "Model"
 
         if load_sample:
             self._load_sample_drawing()
@@ -863,6 +869,60 @@ class AutoCADClient:
             logger.info(f"Inserted block '{block_name}' at {ins_pt}")
             return ref.Handle
 
+    @com_retry()
+    def update_entity_geometry(self, entity_id: str, new_points: List[List[float]]) -> bool:
+        """
+        Updates the vertices/endpoints of an existing Line or Polyline.
+        For lines, new_points must have 2 points.
+        """
+        self.connect()
+        if self.is_mock:
+            if entity_id not in self.mock.entities:
+                return False
+            ent = self.mock.entities[entity_id]
+            t = ent.get("type", "").lower()
+            if t == "line" and len(new_points) == 2:
+                ent["start"] = new_points[0]
+                ent["end"] = new_points[1]
+                return True
+            elif t == "polyline":
+                # Only update vertices, leave closed status alone
+                ent["vertices"] = new_points
+                return True
+            return False
+
+        with _com_lock:
+            try:
+                entity = self._doc.HandleToObject(entity_id)
+            except Exception:
+                return False
+
+            obj_name = entity.ObjectName
+            try:
+                if obj_name == "AcDbLine":
+                    if len(new_points) >= 2:
+                        entity.StartPoint = to_variant_point(new_points[0])
+                        entity.EndPoint = to_variant_point(new_points[1])
+                        entity.Update()
+                        return True
+                elif obj_name in ("AcDbPolyline", "AcDb2dPolyline"):
+                    coords = []
+                    for pt in new_points:
+                        coords.extend([pt[0], pt[1]])
+                    entity.Coordinates = to_variant_doubles(coords)
+                    entity.Update()
+                    return True
+                elif obj_name == "AcDb3dPolyline":
+                    coords = []
+                    for pt in new_points:
+                        coords.extend([pt[0], pt[1], pt[2] if len(pt)>2 else 0.0])
+                    entity.Coordinates = to_variant_doubles(coords)
+                    entity.Update()
+                    return True
+            except Exception as e:
+                logger.error(f"update_entity_geometry error: {e}")
+            return False
+
     # ------------------------------------------------------------------
     # Modification Operations
     # ------------------------------------------------------------------
@@ -1365,6 +1425,461 @@ class AutoCADClient:
             self._doc.PurgeAll()
             logger.info("PurgeAll executed.")
             return True
+
+    # ------------------------------------------------------------------
+    # Phase 6: Construction Documents
+    # ------------------------------------------------------------------
+
+    @com_retry()
+    def create_layout(self, layout_name: str) -> Dict[str, Any]:
+        """Creates a new layout in paper space."""
+        self.connect()
+        if self.is_mock:
+            if layout_name in self.mock.layouts:
+                return {"status": "error", "error": f"Layout '{layout_name}' already exists"}
+            self.mock.layouts[layout_name] = {"active": False}
+            return {"status": "success", "layout_name": layout_name}
+
+        with _com_lock:
+            try:
+                layout = self._doc.Layouts.Add(layout_name)
+                return {"status": "success", "layout_name": layout_name}
+            except Exception as e:
+                logger.error(f"create_layout error: {e}")
+                return {"status": "error", "error": str(e)}
+
+    @com_retry()
+    def switch_to_layout(self, layout_name: str) -> Dict[str, Any]:
+        """Switches active space layout."""
+        self.connect()
+        if self.is_mock:
+            if layout_name not in self.mock.layouts:
+                return {"status": "error", "error": f"Layout '{layout_name}' does not exist"}
+            for name in self.mock.layouts:
+                self.mock.layouts[name]["active"] = (name == layout_name)
+            self.mock.active_layout = layout_name
+            return {"status": "success", "layout_name": layout_name}
+
+        with _com_lock:
+            try:
+                layout = self._doc.Layouts.Item(layout_name)
+                self._doc.ActiveLayout = layout
+                if layout_name.lower() == "model":
+                    self._doc.ActiveSpace = 1 # acModelSpace
+                else:
+                    self._doc.ActiveSpace = 0 # acPaperSpace
+                return {"status": "success", "layout_name": layout_name}
+            except Exception as e:
+                logger.error(f"switch_to_layout error: {e}")
+                return {"status": "error", "error": str(e)}
+
+    @com_retry()
+    def create_viewport(
+        self,
+        layout_name: str,
+        center: List[float],
+        width: float,
+        height: float,
+        scale: float,
+    ) -> Dict[str, Any]:
+        """Creates a viewport in paper space with custom scaling."""
+        self.connect()
+        if self.is_mock:
+            if layout_name not in self.mock.layouts:
+                return {"status": "error", "error": f"Layout '{layout_name}' does not exist"}
+            h = self.mock._next_handle()
+            vp_ent = {
+                "handle": h,
+                "type": "Viewport",
+                "layout_name": layout_name,
+                "center": center,
+                "width": width,
+                "height": height,
+                "scale": scale,
+                "bounding_box": {
+                    "min_point": [center[0] - width/2, center[1] - height/2, 0.0],
+                    "max_point": [center[0] + width/2, center[1] + height/2, 0.0]
+                }
+            }
+            self.mock.entities[h] = vp_ent
+            return {"status": "success", "handle": h, "layout_name": layout_name}
+
+        with _com_lock:
+            try:
+                layout = self._doc.Layouts.Item(layout_name)
+                self._doc.ActiveLayout = layout
+                self._doc.ActiveSpace = 0 # acPaperSpace
+                
+                var_center = to_variant_point(center)
+                vp = self._doc.PaperSpace.AddPViewport(var_center, float(width), float(height))
+                vp.ViewportOn = True
+                if scale > 0:
+                    vp.CustomScale = 1.0 / scale
+                else:
+                    vp.CustomScale = 1.0
+                vp.Update()
+                return {"status": "success", "handle": vp.Handle, "layout_name": layout_name}
+            except Exception as e:
+                logger.error(f"create_viewport error: {e}")
+                return {"status": "error", "error": str(e)}
+
+    @com_retry()
+    def insert_title_block(
+        self,
+        layout_name: str,
+        block_name: str,
+        insertion_point: List[float],
+        scale: float,
+    ) -> Dict[str, Any]:
+        """Inserts a title block in paper space."""
+        self.connect()
+        ins_pt = [float(insertion_point[0]), float(insertion_point[1]), float(insertion_point[2]) if len(insertion_point) > 2 else 0.0]
+        if self.is_mock:
+            if layout_name not in self.mock.layouts:
+                return {"status": "error", "error": f"Layout '{layout_name}' does not exist"}
+            h = self.mock._next_handle()
+            self.mock.entities[h] = {
+                "handle": h,
+                "type": "Block",
+                "block_name": block_name,
+                "insertion_point": ins_pt,
+                "scale": [scale, scale, scale],
+                "rotation": 0.0,
+                "layout_name": layout_name,
+                "is_title_block": True,
+                "bounding_box": {
+                    "min_point": ins_pt,
+                    "max_point": [ins_pt[0] + 841 * scale, ins_pt[1] + 594 * scale, ins_pt[2]]
+                }
+            }
+            return {"status": "success", "handle": h, "layout_name": layout_name}
+
+        with _com_lock:
+            try:
+                layout = self._doc.Layouts.Item(layout_name)
+                self._doc.ActiveLayout = layout
+                self._doc.ActiveSpace = 0 # acPaperSpace
+                
+                # Check block reference exists
+                from block_library import block_library
+                if not block_library.ensure_block_loaded(block_name, doc=self._doc, is_mock=False):
+                    raise RuntimeError(f"Block '{block_name}' not found.")
+
+                var_ins = to_variant_point(ins_pt)
+                ref = self._doc.PaperSpace.InsertBlock(var_ins, block_name, float(scale), float(scale), float(scale), 0.0)
+                ref.Update()
+                return {"status": "success", "handle": ref.Handle, "layout_name": layout_name}
+            except Exception as e:
+                logger.error(f"insert_title_block error: {e}")
+                return {"status": "error", "error": str(e)}
+
+    @com_retry()
+    def insert_block_with_attributes(
+        self,
+        block_name: str,
+        insertion_point: List[float],
+        attributes: Dict[str, str],
+        scale: float = 1.0,
+        rotation: float = 0.0,
+        layer: str = "0",
+    ) -> Dict[str, Any]:
+        """Inserts a block reference and populates attribute tag-value pairs."""
+        self.connect()
+        ins_pt = [float(insertion_point[0]), float(insertion_point[1]), float(insertion_point[2]) if len(insertion_point) > 2 else 0.0]
+        if self.is_mock:
+            from block_library import block_library
+            block_library.ensure_block_loaded(block_name, is_mock=True)
+
+            h = self.mock._next_handle()
+            self.mock.entities[h] = {
+                "handle": h,
+                "type": "Block",
+                "block_name": block_name,
+                "insertion_point": ins_pt,
+                "scale": [scale, scale, scale],
+                "rotation": rotation,
+                "layer": layer,
+                "attributes": attributes,
+                "bounding_box": {
+                    "min_point": [ins_pt[0] - 500 * scale, ins_pt[1] - 500 * scale, ins_pt[2]],
+                    "max_point": [ins_pt[0] + 500 * scale, ins_pt[1] + 500 * scale, ins_pt[2]]
+                }
+            }
+            return {"status": "success", "handle": h, "block_name": block_name}
+
+        with _com_lock:
+            try:
+                from block_library import block_library
+                if not block_library.ensure_block_loaded(block_name, doc=self._doc, is_mock=False):
+                    raise RuntimeError(f"Block '{block_name}' not found.")
+
+                var_ins = to_variant_point(ins_pt)
+                rot_rad = math.radians(rotation)
+                ref = self._model.InsertBlock(var_ins, block_name, float(scale), float(scale), float(scale), rot_rad)
+                ref.Layer = layer
+                if ref.HasAttributes:
+                    attribs = ref.GetAttributes()
+                    if attribs:
+                        for attr in attribs:
+                            tag = attr.TagString
+                            if tag in attributes:
+                                attr.TextString = attributes[tag]
+                                attr.Update()
+                ref.Update()
+                return {"status": "success", "handle": ref.Handle, "block_name": block_name}
+            except Exception as e:
+                logger.error(f"insert_block_with_attributes error: {e}")
+                return {"status": "error", "error": str(e)}
+
+    @com_retry()
+    def generate_block_schedule(
+        self,
+        output_csv_path: str,
+        insert_table: bool = True,
+        insertion_point: List[float] = [0.0, 0.0, 0.0],
+    ) -> Dict[str, Any]:
+        """Queries drawing blocks, aggregates attributes, writes CSV and creates CAD table."""
+        self.connect()
+        blocks = []
+        if self.is_mock:
+            for ent in self.mock.entities.values():
+                if ent.get("type") == "Block":
+                    blocks.append({
+                        "handle": ent.get("handle"),
+                        "block_name": ent.get("block_name"),
+                        "layer": ent.get("layer", "0"),
+                        "insertion_point": ent.get("insertion_point"),
+                        "attributes": ent.get("attributes", {})
+                    })
+        else:
+            with _com_lock:
+                count = self._model.Count
+                for i in range(count):
+                    try:
+                        entity = self._model.Item(i)
+                        mapped_type = _map_entity_type(entity.ObjectName)
+                        if mapped_type == "Block":
+                            attrs = {}
+                            if entity.HasAttributes:
+                                attribs = entity.GetAttributes()
+                                if attribs:
+                                    for attr in attribs:
+                                        attrs[attr.TagString] = attr.TextString
+                            blocks.append({
+                                "handle": entity.Handle,
+                                "block_name": entity.Name,
+                                "layer": entity.Layer,
+                                "insertion_point": com_point_to_list(entity.InsertionPoint),
+                                "attributes": attrs
+                            })
+                    except Exception as e:
+                        logger.warning(f"Error reading block for schedule: {e}")
+                        continue
+
+        import csv
+        headers = ["Handle", "Block Name", "Layer", "X", "Y", "Z", "Attributes"]
+        rows = []
+        for b in blocks:
+            ip = b["insertion_point"]
+            x = ip[0] if len(ip) > 0 else 0.0
+            y = ip[1] if len(ip) > 1 else 0.0
+            z = ip[2] if len(ip) > 2 else 0.0
+            attrs_str = ";".join([f"{k}={v}" for k, v in b["attributes"].items()])
+            rows.append([b["handle"], b["block_name"], b["layer"], f"{x:.2f}", f"{y:.2f}", f"{z:.2f}", attrs_str])
+
+        try:
+            with open(output_csv_path, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(headers)
+                writer.writerows(rows)
+        except Exception as e:
+            logger.error(f"generate_block_schedule CSV write error: {e}")
+            return {"status": "error", "error": f"CSV write error: {e}"}
+
+        table_handle = None
+        if insert_table:
+            num_rows = len(rows) + 2
+            num_cols = len(headers)
+            if self.is_mock:
+                table_handle = self.mock._next_handle()
+                self.mock.entities[table_handle] = {
+                    "handle": table_handle,
+                    "type": "Table",
+                    "insertion_point": insertion_point,
+                    "num_rows": num_rows,
+                    "num_cols": num_cols,
+                    "headers": headers,
+                    "rows": rows,
+                    "bounding_box": {
+                        "min_point": [insertion_point[0], insertion_point[1] - num_rows * 250, 0.0],
+                        "max_point": [insertion_point[0] + num_cols * 1000, insertion_point[1], 0.0]
+                    }
+                }
+            else:
+                with _com_lock:
+                    try:
+                        var_ins = to_variant_point(insertion_point)
+                        table = self._model.AddTable(var_ins, num_rows, num_cols, 250.0, 1000.0)
+                        table.SetText(0, 0, "Block Schedule")
+                        for c, h_name in enumerate(headers):
+                            table.SetText(1, c, h_name)
+                        for r, row in enumerate(rows):
+                            for c, val in enumerate(row):
+                                table.SetText(r + 2, c, val)
+                        table.Update()
+                        table_handle = table.Handle
+                    except Exception as e:
+                        logger.error(f"generate_block_schedule CAD table creation error: {e}")
+
+        return {
+            "status": "success",
+            "csv_path": output_csv_path,
+            "table_inserted": insert_table,
+            "table_handle": table_handle,
+            "record_count": len(rows),
+        }
+
+    @com_retry()
+    def generate_room_area_schedule(
+        self,
+        output_csv_path: str,
+        insert_table: bool = True,
+        insertion_point: List[float] = [0.0, 0.0, 0.0],
+    ) -> Dict[str, Any]:
+        """Queries room text labels, aggregates names and areas, writes CSV and creates CAD table."""
+        self.connect()
+        rooms = []
+        if self.is_mock:
+            for ent in self.mock.entities.values():
+                if ent.get("type") in ("Text", "MText"):
+                    txt_val = ent.get("text", "")
+                    name, area = parse_room_label(txt_val)
+                    if name != "Unknown" or area > 0:
+                        rooms.append({
+                            "handle": ent.get("handle"),
+                            "room_name": name,
+                            "area_sqm": area,
+                            "layer": ent.get("layer", "A-ANNO-TEXT")
+                        })
+        else:
+            with _com_lock:
+                count = self._model.Count
+                for i in range(count):
+                    try:
+                        entity = self._model.Item(i)
+                        mapped_type = _map_entity_type(entity.ObjectName)
+                        if mapped_type in ("Text", "MText"):
+                            txt_val = entity.TextString
+                            name, area = parse_room_label(txt_val)
+                            if name != "Unknown" or area > 0:
+                                rooms.append({
+                                    "handle": entity.Handle,
+                                    "room_name": name,
+                                    "area_sqm": area,
+                                    "layer": entity.Layer
+                                })
+                    except Exception as e:
+                        logger.warning(f"Error reading room text for schedule: {e}")
+                        continue
+
+        import csv
+        headers = ["Room Name", "Area (sqm)"]
+        rows = [[r["room_name"], f"{r['area_sqm']:.2f}"] for r in rooms]
+
+        try:
+            with open(output_csv_path, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(headers)
+                writer.writerows(rows)
+        except Exception as e:
+            logger.error(f"generate_room_area_schedule CSV write error: {e}")
+            return {"status": "error", "error": f"CSV write error: {e}"}
+
+        table_handle = None
+        if insert_table:
+            num_rows = len(rows) + 2
+            num_cols = len(headers)
+            if self.is_mock:
+                table_handle = self.mock._next_handle()
+                self.mock.entities[table_handle] = {
+                    "handle": table_handle,
+                    "type": "Table",
+                    "insertion_point": insertion_point,
+                    "num_rows": num_rows,
+                    "num_cols": num_cols,
+                    "headers": headers,
+                    "rows": rows,
+                    "bounding_box": {
+                        "min_point": [insertion_point[0], insertion_point[1] - num_rows * 250, 0.0],
+                        "max_point": [insertion_point[0] + num_cols * 1000, insertion_point[1], 0.0]
+                    }
+                }
+            else:
+                with _com_lock:
+                    try:
+                        var_ins = to_variant_point(insertion_point)
+                        table = self._model.AddTable(var_ins, num_rows, num_cols, 250.0, 1000.0)
+                        table.SetText(0, 0, "Room Area Schedule")
+                        for c, h_name in enumerate(headers):
+                            table.SetText(1, c, h_name)
+                        for r, row in enumerate(rows):
+                            for c, val in enumerate(row):
+                                table.SetText(r + 2, c, val)
+                        table.Update()
+                        table_handle = table.Handle
+                    except Exception as e:
+                        logger.error(f"generate_room_area_schedule CAD table creation error: {e}")
+
+        return {
+            "status": "success",
+            "csv_path": output_csv_path,
+            "table_inserted": insert_table,
+            "table_handle": table_handle,
+            "record_count": len(rows),
+        }
+
+
+def parse_room_label(text_val: str) -> Tuple[str, float]:
+    """Parses a room label text string into (room_name, area_sqm).
+    
+    Only returns a valid result if the text contains a recognisable area value
+    (a number followed by m² or sqm, OR a second line containing a numeric value).
+    Generic text with no area info returns ("Unknown", 0.0).
+    """
+    import re
+    # AutoCAD MText newline is often \P or \n.
+    cleaned = text_val.replace("\\P", "\n").strip()
+    # Remove standard formatting like {\fArial|b0|i0|c0|p34;Room Name\nArea m²}
+    cleaned = re.sub(r"\\[A-Za-z0-9_]+(;?)", "", cleaned)
+    cleaned = re.sub(r"[{}]", "", cleaned)
+    
+    lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
+    if len(lines) >= 2:
+        name = lines[0]
+        area_str = lines[1]
+        # Only accept area line if it contains a number (area value)
+        match = re.search(r"([\d\.,]+)", area_str)
+        if match:
+            try:
+                area = float(match.group(1).replace(",", ""))
+                return name, area
+            except ValueError:
+                pass
+        # Two lines but no parseable area — not a room label
+        return "Unknown", 0.0
+    elif len(lines) == 1:
+        # Must explicitly have m² or sqm to be recognised as a room label
+        match = re.search(r"^(.*?)\s+([\d\.,]+)\s*m[²2]", lines[0])
+        if match:
+            try:
+                area = float(match.group(2).replace(",", ""))
+                return match.group(1).strip(), area
+            except ValueError:
+                pass
+        # Single line with no area marker — not a room label
+        return "Unknown", 0.0
+    return "Unknown", 0.0
+
 
 
 # ---------------------------------------------------------------------------
