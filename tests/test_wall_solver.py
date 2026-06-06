@@ -164,5 +164,51 @@ class TestBuildWallPolylineVertices(unittest.TestCase):
         self.assertEqual(len(verts), 0)
 
 
+class TestParallelCollinearWallJunctions(unittest.TestCase):
+
+    def test_partial_overlap_resolved(self):
+        # Wall A from (0,0) to (1000,0)
+        # Wall B from (500,0) to (1500,0)
+        # Overlap resolved: A ends at (750,0), B starts at (750,0)
+        wall_a = make_wall(0, 0, 1000, 0, thickness=200.0, handle="WA")
+        wall_b = make_wall(500, 0, 1500, 0, thickness=200.0, handle="WB")
+        
+        modified = solve_wall_junctions([wall_a, wall_b])
+        # Both walls WA and WB should be modified and returned
+        self.assertEqual(len(modified), 2)
+        mod_dict = {w["handle"]: w for w in modified}
+        
+        cl_a = _wall_to_centerline(mod_dict["WA"]["vertices"])
+        cl_b = _wall_to_centerline(mod_dict["WB"]["vertices"])
+        
+        # Verify A goes from (0,0) to (750,0)
+        self.assertAlmostEqual(cl_a[0][0], 0.0, places=1)
+        self.assertAlmostEqual(cl_a[0][1], 0.0, places=1)
+        self.assertAlmostEqual(cl_a[1][0], 750.0, places=1)
+        self.assertAlmostEqual(cl_a[1][1], 0.0, places=1)
+        
+        # Verify B goes from (750,0) to (1500,0)
+        self.assertAlmostEqual(cl_b[0][0], 750.0, places=1)
+        self.assertAlmostEqual(cl_b[0][1], 0.0, places=1)
+        self.assertAlmostEqual(cl_b[1][0], 1500.0, places=1)
+        self.assertAlmostEqual(cl_b[1][1], 0.0, places=1)
+
+    def test_b_inside_a_collapses_b(self):
+        # Wall A from (0,0) to (2000,0)
+        # Wall B from (500,0) to (1500,0)
+        wall_a = make_wall(0, 0, 2000, 0, thickness=200.0, handle="WA")
+        wall_b = make_wall(500, 0, 1500, 0, thickness=200.0, handle="WB")
+        
+        modified = solve_wall_junctions([wall_a, wall_b])
+        mod_dict = {w["handle"]: w for w in modified}
+        
+        # WB is completely inside WA, so it is collapsed (vertices should be empty)
+        self.assertIn("WB", mod_dict)
+        self.assertEqual(len(mod_dict["WB"]["vertices"]), 0)
+        
+        # WA should be modified/rebuilt
+        self.assertIn("WA", mod_dict)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
